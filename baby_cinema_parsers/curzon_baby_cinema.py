@@ -610,3 +610,4 @@ def _create_screenings(found_films, found_showtimes, found_booking_urls, found_c
                 print(f"    Error creating screening for {film_title}: {e}")
     
     return date_screenings
+

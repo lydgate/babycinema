@@ -8,8 +8,11 @@ This modular version imports individual cinema parsers from the baby_cinema_pars
 
 import argparse
 import sys
+import time
 from datetime import datetime
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 # Import configuration
 try:
@@ -30,6 +33,14 @@ from baby_cinema_parsers import (
     fetch_everyman_baby_screenings,
     fetch_lexi_baby_screenings,
 )
+
+# Thread-local storage for print synchronization
+print_lock = threading.Lock()
+
+def safe_print(*args, **kwargs):
+    """Thread-safe print function"""
+    with print_lock:
+        print(*args, **kwargs)
 
 
 def get_available_cinemas():
@@ -60,7 +71,7 @@ def get_available_cinemas():
     return available_cinemas
 
 
-def generate_calendar_html(screenings, venues_with_no_films=None):
+def generate_calendar_html(all_screenings, venues_with_no_films=None):
     """Generate a calendar-style HTML view of baby-friendly screenings"""
     
     if venues_with_no_films is None:
@@ -77,7 +88,7 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
     
     # Group screenings by date
     screenings_by_date = defaultdict(list)
-    for screening in screenings:
+    for screening in all_screenings:
         date_key = screening['datetime'].strftime('%Y-%m-%d')
         screenings_by_date[date_key].append(screening)
     
@@ -208,6 +219,7 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
             color: #666;
             font-size: 14px;
         }}
+
         .screening-time {{
             background: #ff69b4;
             color: white;
@@ -250,10 +262,17 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
             <option value="all">All Venues</option>
 """
     
-    # Add filter options for all configured venues
-    for cinema_id, config in VENUE_CONFIG.items():
-        for venue in config['venues']:
-            html += f'            <option value="{venue}">{venue}</option>\n'
+    # Add filter options for venues that were actually scanned
+    scanned_venues = set()
+    for screening in all_screenings:
+        scanned_venues.add(screening['venue'])
+    
+    # Also add venues that had no films
+    for venue in venues_with_no_films:
+        scanned_venues.add(venue)
+    
+    for venue in sorted(scanned_venues):
+        html += f'            <option value="{venue}">{venue}</option>\n'
     
     html += """        </select>
     </div>
@@ -263,8 +282,17 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
         <div class="urls-content">
 """
     
-    # Add URL sections for each venue
-    for venue, url in main_venue_urls.items():
+    # Add URL sections for each venue that was actually scanned
+    scanned_venues = set()
+    for screening in all_screenings:
+        scanned_venues.add(screening['venue'])
+    
+    # Also add venues that had no films
+    for venue in venues_with_no_films:
+        scanned_venues.add(venue)
+    
+    for venue in sorted(scanned_venues):
+        url = main_venue_urls.get(venue, "#")
         # Apply red styling if venue has no films
         css_class = "no-films" if venue in venues_with_no_films else ""
         html += f"""
@@ -329,13 +357,13 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
     
     <script>
         function filterContent() {
-            const filter = document.getElementById('venueFilter').value;
+            const venueFilter = document.getElementById('venueFilter').value;
             
             // Filter URL sections
             const venueUrls = document.querySelectorAll('.venue-urls');
             venueUrls.forEach(venueUrl => {
                 const venue = venueUrl.getAttribute('data-venue');
-                if (filter === 'all' || venue === filter) {
+                if (venueFilter === 'all' || venue === venueFilter) {
                     venueUrl.style.display = 'block';
                 } else {
                     venueUrl.style.display = 'none';
@@ -346,10 +374,21 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
             const screenings = document.querySelectorAll('.screening');
             screenings.forEach(screening => {
                 const venue = screening.getAttribute('data-venue');
-                if (filter === 'all' || venue === filter) {
+                if (venueFilter === 'all' || venue === venueFilter) {
                     screening.style.display = 'flex';
                 } else {
                     screening.style.display = 'none';
+                }
+            });
+            
+            // Hide empty date groups
+            const dateGroups = document.querySelectorAll('.date-group');
+            dateGroups.forEach(dateGroup => {
+                const visibleScreenings = dateGroup.querySelectorAll('.screening[style*="flex"]');
+                if (visibleScreenings.length === 0) {
+                    dateGroup.style.display = 'none';
+                } else {
+                    dateGroup.style.display = 'block';
                 }
             });
         }
@@ -359,6 +398,83 @@ def generate_calendar_html(screenings, venues_with_no_films=None):
 """
     
     return html
+
+
+def fetch_cinema_screenings(cinema_id, cinema_info, venue_overrides, debug_mode):
+    """Fetch screenings for a single cinema (for parallel execution)"""
+    start_time = time.time()
+    
+    try:
+        safe_print(f"🔄 [{cinema_id.upper()}] Starting {cinema_info['description']}...")
+        
+        # Get venues for this cinema (use override if provided)
+        venues = venue_overrides.get(cinema_id, cinema_info.get('venues', []))
+        if venues:
+            safe_print(f"  📍 [{cinema_id.upper()}] Venues: {', '.join(venues)}")
+        
+        # Check if the function accepts venues parameter
+        import inspect
+        func_signature = inspect.signature(cinema_info['function'])
+        accepts_venues = 'venues' in func_signature.parameters
+        
+        # Pass venues to the function if it's configurable and accepts venues
+        if cinema_info.get('configurable') and venues and accepts_venues:
+            # Validate venues
+            if not validate_venues(cinema_id, venues):
+                safe_print(f"  ❌ [{cinema_id.upper()}] Skipping due to invalid venues")
+                return {
+                    'cinema_id': cinema_id,
+                    'cinema_name': cinema_info['description'],
+                    'screenings': [],
+                    'error': 'Invalid venues',
+                    'venues_with_no_films': venues,
+                    'duration': time.time() - start_time
+                }
+            
+            # Call function with venues parameter
+            screenings = cinema_info['function'](debug_mode=debug_mode, venues=venues)
+        else:
+            # Call function without venues parameter
+            if accepts_venues and venues:
+                safe_print(f"  ℹ️  [{cinema_id.upper()}] Function doesn't accept venues parameter, using default venues")
+            screenings = cinema_info['function'](debug_mode=debug_mode)
+        
+        # Add source information to each screening
+        for screening in screenings:
+            screening['source_cinema'] = cinema_id
+            screening['source_name'] = cinema_info['description']
+        
+        duration = time.time() - start_time
+        safe_print(f"  ✅ [{cinema_id.upper()}] COMPLETED - Found {len(screenings)} screenings")
+        
+        # Track venues with no films
+        venues_with_no_films = []
+        if len(screenings) == 0:
+            venue_name = cinema_info['description'].split(' - ')[0]
+            venues_with_no_films.append(venue_name)
+            safe_print(f"  ⚠️  [{cinema_id.upper()}] No films found for {venue_name}")
+        
+        return {
+            'cinema_id': cinema_id,
+            'cinema_name': cinema_info['description'],
+            'screenings': screenings,
+            'error': None,
+            'venues_with_no_films': venues_with_no_films,
+            'duration': duration
+        }
+        
+    except Exception as e:
+        duration = time.time() - start_time
+        safe_print(f"  ❌ [{cinema_id.upper()}] FAILED - Error: {e}")
+        venue_name = cinema_info['description'].split(' - ')[0]
+        return {
+            'cinema_id': cinema_id,
+            'cinema_name': cinema_info['description'],
+            'screenings': [],
+            'error': str(e),
+            'venues_with_no_films': [venue_name],
+            'duration': duration
+        }
 
 
 def main():
@@ -376,6 +492,7 @@ Examples:
   python baby_friendly.py --everyman-venues "Muswell Hill" "Hampstead"  # Custom Everyman venues
   python baby_friendly.py --picturehouse-venues "London - Brixton"      # Custom Picturehouse venues
   python baby_friendly.py --debug                            # Enable debug mode
+  python baby_friendly.py --max-workers 4                    # Set max parallel workers
         """
     )
     
@@ -414,6 +531,12 @@ Examples:
         '--debug', 
         action='store_true',
         help='Enable debug mode (save page content to files)'
+    )
+    parser.add_argument(
+        '--max-workers',
+        type=int,
+        default=4,
+        help='Maximum number of parallel workers (default: 4)'
     )
     
     args = parser.parse_args()
@@ -459,6 +582,14 @@ Examples:
         cinemas_to_scan = list(available_cinemas.keys())
         print("Scanning all available cinemas")
     
+    # Reorder cinemas to run slowest ones first (Picturehouse, Everyman, then Curzon)
+    slow_cinemas = ['picturehouse', 'everyman', 'curzon']
+    fast_cinemas = [c for c in cinemas_to_scan if c not in slow_cinemas]
+    cinemas_to_scan = [c for c in slow_cinemas if c in cinemas_to_scan] + fast_cinemas
+    
+    if len(slow_cinemas) > 0 and any(c in cinemas_to_scan for c in slow_cinemas):
+        print(f"🔄 Reordered to run slow cinemas first: {', '.join(cinemas_to_scan)}")
+    
     # Enable debug mode
     debug_mode = args.debug
     if debug_mode:
@@ -473,55 +604,106 @@ Examples:
     if args.curzon_venues:
         venue_overrides['curzon'] = args.curzon_venues
     
-    # Fetch screenings from selected sources
+    print(f"\n🚀 Starting parallel execution with {args.max_workers} workers...")
+    print(f"📋 Processing {len(cinemas_to_scan)} cinemas in parallel")
+    print("=" * 50)
+    
+    # Fetch screenings from selected sources using parallel execution
     all_screenings = []
     venues_with_no_films = set()
+    cinema_results = {}
+    completed_count = 0
+    total_cinemas = len([c for c in cinemas_to_scan if c in available_cinemas])
     
-    for cinema_id in cinemas_to_scan:
-        if cinema_id in available_cinemas:
-            cinema_info = available_cinemas[cinema_id]
-            print(f"\nFetching {cinema_info['description']}...")
-            
-            # Get venues for this cinema (use override if provided)
-            venues = venue_overrides.get(cinema_id, cinema_info.get('venues', []))
-            if venues:
-                print(f"  Venues: {', '.join(venues)}")
+    # Use ThreadPoolExecutor for parallel execution
+    with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
+        # Submit all cinema fetching tasks
+        future_to_cinema = {
+            executor.submit(
+                fetch_cinema_screenings, 
+                cinema_id, 
+                available_cinemas[cinema_id], 
+                venue_overrides, 
+                debug_mode
+            ): cinema_id 
+            for cinema_id in cinemas_to_scan 
+            if cinema_id in available_cinemas
+        }
+        
+        print(f"📤 Submitted {len(future_to_cinema)} tasks to thread pool")
+        print("⏳ Waiting for results...\n")
+        
+        # Collect results as they complete
+        for future in as_completed(future_to_cinema):
+            cinema_id = future_to_cinema[future]
+            completed_count += 1
             
             try:
-                # Pass venues to the function if it's configurable
-                if cinema_info.get('configurable') and venues:
-                    # Validate venues
-                    if not validate_venues(cinema_id, venues):
-                        print(f"  Skipping {cinema_id} due to invalid venues")
-                        continue
-                    
-                    # Call function with venues parameter
-                    screenings = cinema_info['function'](debug_mode=debug_mode, venues=venues)
-                else:
-                    # Call function without venues parameter
-                    screenings = cinema_info['function'](debug_mode=debug_mode)
+                result = future.result()
+                cinema_results[cinema_id] = result
                 
-                all_screenings.extend(screenings)
-                print(f"Found {len(screenings)} screenings from {cinema_id}")
+                # Add screenings to the main list
+                all_screenings.extend(result['screenings'])
                 
                 # Track venues with no films
-                if len(screenings) == 0:
-                    venue_name = cinema_info['description'].split(' - ')[0]
-                    venues_with_no_films.add(venue_name)
-                    print(f"❌ No films found for {venue_name}")
+                venues_with_no_films.update(result['venues_with_no_films'])
+                
+                # Print progress summary
+                duration_str = f"({result['duration']:.1f}s)"
+                if result['error']:
+                    safe_print(f"📊 [{completed_count}/{total_cinemas}] ❌ {result['cinema_name']}: {result['error']} {duration_str}")
+                else:
+                    safe_print(f"📊 [{completed_count}/{total_cinemas}] ✅ {result['cinema_name']}: {len(result['screenings'])} screenings {duration_str}")
+                
+                # Show remaining cinemas if any
+                remaining = total_cinemas - completed_count
+                if remaining > 0:
+                    remaining_cinemas = [cid for cid in cinemas_to_scan if cid in available_cinemas and cid not in cinema_results]
+                    safe_print(f"   ⏳ {remaining} cinema(s) still processing: {', '.join(remaining_cinemas)}")
                     
-            except Exception as e:
-                print(f"Error fetching {cinema_id}: {e}")
-                # Also mark as no films if there was an error
-                venue_name = cinema_info['description'].split(' - ')[0]
-                venues_with_no_films.add(venue_name)
-        else:
-            print(f"Unknown cinema: {cinema_id}")
+            except Exception as exc:
+                safe_print(f"📊 [{completed_count}/{total_cinemas}] ❌ {cinema_id} generated an exception: {exc}")
+                cinema_results[cinema_id] = {
+                    'cinema_id': cinema_id,
+                    'cinema_name': cinema_id,
+                    'screenings': [],
+                    'error': str(exc),
+                    'venues_with_no_films': [],
+                    'duration': 0.0
+                }
+        
+        print(f"\n🎯 All {total_cinemas} cinemas processed!")
     
     # Sort all screenings by datetime
     all_screenings.sort(key=lambda x: x['datetime'])
     
-    print(f"\nTotal baby-friendly screenings found: {len(all_screenings)}")
+    print("\n" + "=" * 50)
+    print("📊 EXECUTION SUMMARY")
+    print("=" * 50)
+    
+    total_screenings = len(all_screenings)
+    successful_cinemas = sum(1 for r in cinema_results.values() if not r['error'])
+    failed_cinemas = len(cinema_results) - successful_cinemas
+    
+    print(f"✅ Successful cinemas: {successful_cinemas}")
+    if failed_cinemas > 0:
+        print(f"❌ Failed cinemas: {failed_cinemas}")
+    
+    print(f"🎬 Total baby-friendly screenings found: {total_screenings}")
+    
+    # Show breakdown by cinema
+    if total_screenings > 0:
+        print("\n📈 Screenings by cinema:")
+        cinema_counts = defaultdict(int)
+        for screening in all_screenings:
+            cinema_counts[screening['source_name']] += 1
+        
+        for cinema_name, count in sorted(cinema_counts.items()):
+            print(f"  {cinema_name}: {count} screenings")
+    
+    # Show venues with no films
+    if venues_with_no_films:
+        print(f"\n⚠️  Venues with no films: {', '.join(sorted(venues_with_no_films))}")
     
     # Generate HTML calendar
     html_content = generate_calendar_html(all_screenings, venues_with_no_films)
@@ -530,7 +712,7 @@ Examples:
     with open('baby_friendly_calendar.html', 'w', encoding='utf-8') as f:
         f.write(html_content)
     
-    print("✅ Generated baby_friendly_calendar.html")
+    print("\n✅ Generated baby_friendly_calendar.html")
     
     if not args.debug:
         print("\nNext steps for improvement:")

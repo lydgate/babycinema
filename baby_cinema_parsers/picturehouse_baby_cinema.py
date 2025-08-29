@@ -347,3 +347,4 @@ def _parse_baby_screenings(film_page_text, film_title, filtered_film_url):
                 continue
     
     return film_screenings
+

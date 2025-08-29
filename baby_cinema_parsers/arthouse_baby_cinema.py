@@ -113,3 +113,4 @@ def fetch_arthouse_baby_screenings(debug_mode=False):
         print(f"Error fetching Arthouse: {e}")
     
     return screenings
+

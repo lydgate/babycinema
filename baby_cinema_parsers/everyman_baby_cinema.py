@@ -504,3 +504,4 @@ def _print_no_screenings_message():
     print("  \n  The page shows general Baby Club information but no specific")
     print("  screening dates and times like 'Thursday 4 September' or 'Tomorrow'")
     print("  that were mentioned in the image description.")
+

@@ -104,3 +104,5 @@ def validate_venues(cinema_id, venues):
             print(f"Available venues: {', '.join(available)}")
             return False
     return True
+
+

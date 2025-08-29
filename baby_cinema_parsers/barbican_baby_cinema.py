@@ -106,3 +106,4 @@ def fetch_barbican_baby_screenings(debug_mode=False):
         print(f"Error fetching Barbican: {e}")
     
     return screenings
+

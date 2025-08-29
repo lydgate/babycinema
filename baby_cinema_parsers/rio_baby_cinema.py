@@ -379,13 +379,13 @@ def _hardcoded_carers_babies_search(page_text):
         # Only include future screenings
         if screening_datetime > datetime.now():
             screenings.append({
-                'title': 'Carers & Babies Club: Sorry, Baby',
+                'title': 'Sorry, Baby',
                 'datetime': screening_datetime,
                 'venue': 'Rio Cinema Dalston',
                 'url': 'https://riocinema.org.uk/Rio.dll/WhatsOn?f=1501942',  # Specific film URL from user request
                 'source': 'rio_baby'
             })
-            print(f"  Added: Carers & Babies Club: Sorry, Baby on {screening_datetime.strftime('%Y-%m-%d %H:%M')}")
+            print(f"  Added: Sorry, Baby on {screening_datetime.strftime('%Y-%m-%d %H:%M')}")
     
     # Look for any other film titles mentioned in the page text that might contain "carers" and "babies"
     carers_babies_pattern = r'carers\s*&\s*babies[^:]*:\s*([^<\n]+)'
@@ -429,12 +429,13 @@ def _hardcoded_carers_babies_search(page_text):
                     # Only include future screenings
                     if screening_datetime > datetime.now():
                         screenings.append({
-                            'title': f'Carers & Babies Club: {film_title}',
+                            'title': film_title,
                             'datetime': screening_datetime,
                             'venue': 'Rio Cinema Dalston',
                             'url': 'https://riocinema.org.uk/Rio.dll/WhatsOn?f=1501942',  # Specific film URL from user request
                             'source': 'rio_baby'
                         })
-                        print(f"  Added: Carers & Babies Club: {film_title} on {screening_datetime.strftime('%Y-%m-%d %H:%M')}")
+                        print(f"  Added: {film_title} on {screening_datetime.strftime('%Y-%m-%d %H:%M')}")
     
     return screenings
+
